@@ -5,15 +5,16 @@
 //! scopes, billing and query/ingest forwarding apply unchanged. A
 //! collection is a namespace; a point is a document:
 //!
-//! - `qdrant_id`      Keyword, the point id as sent (has_id, retrieve, delete);
-//! - `qdrant_payload` stored-only Text, the payload JSON, returned verbatim;
-//! - `qdrant_vec`     Vector, the unnamed vector; `qdrant_vec_{name}` per named vector;
-//! - each payload key (nested objects flattened with `.`) as a typed field,
-//!   so Qdrant filters translate to Kosha `term`/`terms`/`range`/`exists`.
+//! - `~id`      Keyword, the point id (has_id, retrieve, delete);
+//! - `~payload` stored-only Text, the payload JSON, returned verbatim;
+//! - `~vec`     Vector, the unnamed vector; `~vec_{name}` per named vector;
+//! - each payload value as a typed field named by its path, for filters
+//!   (see `qdrant_filter.rs`: Kosha narrows the candidates, and each one
+//!   is then checked against its stored payload with Qdrant's semantics).
 //!
-//! The collection config (vector sizes, distances) lives in one document,
-//! [`META_ID`], excluded from scroll/count. Only `Cosine` distance is
-//! served: that is the only metric Kosha's kNN scores with.
+//! The collection config (vector sizes, distances, payload indexes) lives
+//! in one document, [`META_ID`], excluded from scroll/count. Only `Cosine`
+//! distance is served: that is the only metric Kosha's kNN scores with.
 
 use std::collections::HashMap;
 
@@ -21,12 +22,20 @@ use serde_json::{json, Map, Value};
 
 use crate::http::{Request, Response};
 
+#[path = "qdrant_filter.rs"]
+mod filter;
+
 const META_ID: &str = "__qdrant_collection_config__";
-const ID_FIELD: &str = "qdrant_id";
-const PAYLOAD_FIELD: &str = "qdrant_payload";
-const META_FIELD: &str = "qdrant_meta";
-const VEC_FIELD: &str = "qdrant_vec";
+// `~` never starts a field the payload indexer writes.
+const ID_FIELD: &str = "~id";
+const PAYLOAD_FIELD: &str = "~payload";
+const META_FIELD: &str = "~meta";
+const VEC_FIELD: &str = "~vec";
 const VERSION: &str = "1.12.0";
+/// Page size when the adapter scans candidates itself.
+const SCAN_BATCH: usize = 1000;
+/// The deepest kNN a residual filter widens to.
+const MAX_KNN_K: usize = 10_000;
 
 type Dispatch<'a> = &'a dyn Fn(Request) -> Response;
 
@@ -66,7 +75,8 @@ pub(crate) fn handle(request: &Request, dispatch: Dispatch) -> Option<Response> 
         ("DELETE", [c]) => api
             .call("DELETE", &format!("/v1/namespaces/{}", enc(c)), None)
             .map(|_| json!(true)),
-        ("PUT", [_, "index"]) | ("POST", [_, "index"]) => Ok(completed()),
+        ("PUT", [c, "index"]) | ("POST", [c, "index"]) => api.create_index(c, &body),
+        ("DELETE", [c, "index", field]) => api.delete_index(c, field),
         ("PUT", [c, "points"]) => api.upsert(c, &body),
         ("POST", [c, "points"]) => api.retrieve(c, &body),
         ("GET", [c, "points", id]) => api
@@ -172,6 +182,40 @@ impl Api<'_> {
         }
     }
 
+    fn put_config(&self, c: &str, config: &Value) -> Res {
+        let doc = json!({"id": META_ID, "fields": [
+            {"name": ID_FIELD, "field_type": "Keyword", "value": META_ID},
+            {"name": META_FIELD, "field_type": "Text", "value": config.to_string()},
+        ]});
+        self.ns(c, "documents", json!({"documents": [doc]}))
+    }
+
+    /// Payload indexes are recorded, not built: every payload key is
+    /// indexed already. A `text` index changes how `match.text` matches.
+    fn create_index(&self, c: &str, body: &Value) -> Res {
+        let field = body["field_name"]
+            .as_str()
+            .ok_or((400, "missing field_name".to_string()))?;
+        let schema = body
+            .get("field_schema")
+            .cloned()
+            .unwrap_or(json!("keyword"));
+        filter::check_index_schema(&schema)?;
+        let mut config = self.config(c)?;
+        config["payload_schema"][field] = schema;
+        self.put_config(c, &config)?;
+        Ok(completed())
+    }
+
+    fn delete_index(&self, c: &str, field: &str) -> Res {
+        let mut config = self.config(c)?;
+        if let Some(schema) = config["payload_schema"].as_object_mut() {
+            schema.remove(field);
+        }
+        self.put_config(c, &config)?;
+        Ok(completed())
+    }
+
     fn get_collection(&self, c: &str) -> Res {
         let config = self.config(c)?;
         let count = self.count(c, &json!({}))?["count"].clone();
@@ -181,7 +225,7 @@ impl Api<'_> {
             "points_count": count,
             "indexed_vectors_count": count,
             "segments_count": 1,
-            "payload_schema": {},
+            "payload_schema": payload_schema(&config["payload_schema"]),
             "config": {
                 "params": {"vectors": config["vectors"], "shard_number": 1, "replication_factor": 1,
                            "write_consistency_factor": 1, "on_disk_payload": true},
@@ -230,12 +274,7 @@ impl Api<'_> {
             "/v1/namespaces",
             Some(json!({"namespace": c, "schema": {"fields": fields}})),
         )?;
-        let meta = json!({"vectors": vectors}).to_string();
-        let doc = json!({"id": META_ID, "fields": [
-            {"name": ID_FIELD, "field_type": "Keyword", "value": META_ID},
-            {"name": META_FIELD, "field_type": "Text", "value": meta},
-        ]});
-        self.ns(c, "documents", json!({"documents": [doc]}))?;
+        self.put_config(c, &json!({"vectors": vectors, "payload_schema": {}}))?;
         Ok(json!(true))
     }
 
@@ -273,7 +312,7 @@ impl Api<'_> {
                 Value::Object(o) => fields.extend(o.iter().map(|(k, v)| vector_field(k, v))),
                 _ => {}
             }
-            flatten_payload("", &payload, &mut fields);
+            fields.extend(filter::index_fields(&payload));
             documents.push(json!({"id": id, "fields": fields}));
         }
         self.ns(c, "documents", json!({"documents": documents}))?;
@@ -286,16 +325,32 @@ impl Api<'_> {
             return Ok(json!([]));
         }
         let hits = self.ns(c, "search", search_body(id_terms(&ids), ids.len(), false))?;
-        Ok(json!(points(&hits, body, false)))
+        Ok(json!(points(results(&hits), body, false)))
     }
 
     fn delete(&self, c: &str, body: &Value) -> Res {
-        let filter = match (body.get("points"), body.get("filter")) {
+        let native = match (body.get("points"), body.get("filter")) {
             (Some(ids), _) => id_terms(ids.as_array().map(Vec::as_slice).unwrap_or(&[])),
-            (None, Some(f)) => user_filter(f)?,
+            (None, Some(f)) => {
+                let plan = self.plan(c, Some(f))?;
+                if plan.exact {
+                    plan.native
+                } else {
+                    // Delete exactly the points that pass, by id.
+                    let ids: Vec<Value> = self
+                        .scan(c, &plan, None, usize::MAX)?
+                        .iter()
+                        .map(|d| json!(hit_id(d)))
+                        .collect();
+                    for chunk in ids.chunks(SCAN_BATCH) {
+                        self.ns(c, "delete", json!({"filter": id_terms(chunk)}))?;
+                    }
+                    return Ok(completed());
+                }
+            }
             _ => return Err((400, "delete needs `points` or `filter`".into())),
         };
-        self.ns(c, "delete", json!({"filter": filter}))?;
+        self.ns(c, "delete", json!({"filter": native}))?;
         Ok(completed())
     }
 
@@ -360,17 +415,29 @@ impl Api<'_> {
     fn knn(&self, c: &str, body: &Value, name: &str, vector: Value) -> Res {
         let limit = body["limit"].as_u64().unwrap_or(10) as usize;
         let offset = body["offset"].as_u64().unwrap_or(0) as usize;
-        let k = limit + offset;
-        let mut knn = json!({"field": vec_field(name), "vector": vector, "k": k, "num_candidates": (k * 10).max(100)});
-        if let Some(f) = body.get("filter").filter(|f| !f.is_null()) {
-            knn["filter"] = user_filter(f)?;
-        }
-        let hits = self.ns(
-            c,
-            "search",
-            json!({"query_text": "", "knn": knn, "max_results": limit, "from": offset}),
-        )?;
-        let mut out = points(&hits, body, true);
+        let want = limit + offset;
+        let plan = self.plan(c, body.get("filter"))?;
+        // Exact filter: one kNN. Residual filter: widen k until enough
+        // candidates pass, or the filter's matches run out.
+        let mut k = if plan.exact { want } else { (want * 4).max(64) };
+        let passed = loop {
+            let knn = json!({"field": vec_field(name), "vector": vector, "k": k,
+                             "num_candidates": (k * 10).max(100), "filter": plan.native});
+            let hits = self.ns(
+                c,
+                "search",
+                json!({"query_text": "", "knn": knn, "max_results": k}),
+            )?;
+            let found = results(&hits);
+            let exhausted = found.len() < k || k >= MAX_KNN_K;
+            let passed: Vec<Value> = found.iter().filter(|d| passes(&plan, d)).cloned().collect();
+            if passed.len() >= want || exhausted {
+                break passed;
+            }
+            k = (k * 4).min(MAX_KNN_K);
+        };
+        let page: Vec<Value> = passed.into_iter().skip(offset).take(limit).collect();
+        let mut out = points(&page, body, true);
         if let Some(threshold) = body["score_threshold"].as_f64() {
             out.retain(|p| p["score"].as_f64().unwrap_or(0.0) >= threshold);
         }
@@ -381,40 +448,128 @@ impl Api<'_> {
     /// the next page, which a later call's `offset` starts at, inclusive.
     fn scroll(&self, c: &str, body: &Value) -> Res {
         let limit = body["limit"].as_u64().unwrap_or(10) as usize;
-        let filter = match body.get("filter").filter(|f| !f.is_null()) {
-            Some(f) => user_filter(f)?,
-            None => json!({"match_all": {}}),
-        };
-        let mut page = Vec::new();
-        let mut search = search_body(filter.clone(), limit + 1, true);
-        if let Some(offset) = body.get("offset").and_then(id_string) {
-            // `search_after` is exclusive: fetch the offset point itself first.
-            let first = json!({"bool": {"must": [filter, id_terms(&[json!(offset)])]}});
-            let hits = self.ns(c, "search", search_body(first, 1, true))?;
-            page.extend(points(&hits, body, false));
-            search["search_after"] = json!([offset]);
-        }
-        let hits = self.ns(c, "search", search)?;
-        page.extend(points(&hits, body, false));
+        let plan = self.plan(c, body.get("filter"))?;
+        let offset = body.get("offset").and_then(id_string);
+        let mut page = self.scan(c, &plan, offset.as_deref(), limit + 1)?;
         let next = if page.len() > limit {
-            page.truncate(limit + 1);
-            page.pop().map(|p| p["id"].clone())
+            page.pop().map(|d| id_json(&hit_id(&d)))
         } else {
             None
         };
-        Ok(json!({"points": page, "next_page_offset": next}))
+        Ok(json!({"points": points(&page, body, false), "next_page_offset": next}))
     }
 
     fn count(&self, c: &str, body: &Value) -> Res {
-        let filter = match body.get("filter").filter(|f| !f.is_null()) {
-            Some(f) => user_filter(f)?,
-            None => json!({"match_all": {}}),
-        };
-        let mut search = search_body(filter, 1, false);
+        let plan = self.plan(c, body.get("filter"))?;
+        if !plan.exact {
+            let n = self.scan(c, &plan, None, usize::MAX)?.len();
+            return Ok(json!({"count": n}));
+        }
+        let mut search = search_body(plan.native, 1, false);
         search["exact_total_hits"] = json!(true);
         let hits = self.ns(c, "search", search)?;
         Ok(json!({"count": hits["total_hits"].as_u64().unwrap_or(0)}))
     }
+
+    /// Plan a filter, with the payload schema when it has a full-text
+    /// condition (a `text` index sets the tokenizer).
+    fn plan(&self, c: &str, f: Option<&Value>) -> Result<filter::Plan, (u16, String)> {
+        let text = f.is_some_and(|f| {
+            let f = f.to_string();
+            ["\"text\"", "\"text_any\"", "\"phrase\""]
+                .iter()
+                .any(|k| f.contains(k))
+        });
+        let schema = if text {
+            self.config(c)?["payload_schema"].clone()
+        } else {
+            Value::Null
+        };
+        filter::plan(f, &schema)
+    }
+
+    /// Up to `limit` hits passing `plan`, in id order, starting at the
+    /// point `from` (inclusive).
+    fn scan(
+        &self,
+        c: &str,
+        plan: &filter::Plan,
+        from: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Value>, (u16, String)> {
+        let mut out = Vec::new();
+        if let Some(from) = from {
+            // `search_after` is exclusive: the offset point itself first.
+            let first = json!({"bool": {"must": [plan.native, id_terms(&[json!(from)])]}});
+            let hits = self.ns(c, "search", search_body(first, 1, true))?;
+            out.extend(results(&hits).iter().filter(|d| passes(plan, d)).cloned());
+        }
+        let mut after = from.map(str::to_string);
+        while out.len() < limit {
+            let batch = if plan.exact {
+                (limit - out.len()).min(SCAN_BATCH)
+            } else {
+                SCAN_BATCH
+            };
+            let mut search = search_body(plan.native.clone(), batch, true);
+            if let Some(a) = &after {
+                search["search_after"] = json!([a]);
+            }
+            let hits = self.ns(c, "search", search)?;
+            let found = results(&hits);
+            let Some(last) = found.last() else { break };
+            after = Some(hit_doc_id(last));
+            out.extend(found.iter().filter(|d| passes(plan, d)).cloned());
+            if found.len() < batch {
+                break;
+            }
+        }
+        out.truncate(limit);
+        Ok(out)
+    }
+}
+
+fn results(hits: &Value) -> &[Value] {
+    hits["results"].as_array().map(Vec::as_slice).unwrap_or(&[])
+}
+
+/// Whether a hit passes the plan's filter, checked against its payload.
+fn passes(plan: &filter::Plan, d: &Value) -> bool {
+    match &plan.filter {
+        None => true,
+        Some(f) => filter::matches(f, &hit_payload(d), Some(&hit_id(d)), &plan.schema),
+    }
+}
+
+fn hit_doc_id(d: &Value) -> String {
+    d["doc_id"].as_str().unwrap_or_default().to_string()
+}
+
+fn hit_id(d: &Value) -> String {
+    field_value(d, ID_FIELD).unwrap_or_else(|| hit_doc_id(d))
+}
+
+fn hit_payload(d: &Value) -> Value {
+    field_value(d, PAYLOAD_FIELD)
+        .and_then(|p| serde_json::from_str(&p).ok())
+        .unwrap_or(json!({}))
+}
+
+/// `payload_schema` as `CollectionInfo` reports it.
+fn payload_schema(schema: &Value) -> Value {
+    let info = schema.as_object().into_iter().flatten().map(|(k, s)| {
+        let data_type = s
+            .get("type")
+            .or(Some(s))
+            .and_then(Value::as_str)
+            .unwrap_or("keyword");
+        let mut v = json!({"data_type": data_type, "points": 0});
+        if s.is_object() {
+            v["params"] = s.clone();
+        }
+        (k.clone(), v)
+    });
+    Value::Object(info.collect())
 }
 
 /// A filter-only search that never matches the config document.
@@ -432,103 +587,8 @@ fn id_terms(ids: &[Value]) -> Value {
     json!({"terms": {ID_FIELD: ids}})
 }
 
-/// Qdrant filter → Kosha filter.
-fn user_filter(f: &Value) -> Res {
-    let clauses = |key: &str| -> Result<Vec<Value>, (u16, String)> {
-        match &f[key] {
-            Value::Null => Ok(vec![]),
-            Value::Array(a) => a.iter().map(condition).collect(),
-            one => Ok(vec![condition(one)?]),
-        }
-    };
-    let (must, should, must_not) = (clauses("must")?, clauses("should")?, clauses("must_not")?);
-    let mut b = Map::new();
-    b.insert("must".into(), json!(must));
-    b.insert("must_not".into(), json!(must_not));
-    if !should.is_empty() {
-        b.insert("should".into(), json!(should));
-        b.insert("minimum_should_match".into(), json!(1));
-    }
-    if let Some(min) = f.get("min_should") {
-        b.insert(
-            "should".into(),
-            json!(min["conditions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(condition)
-                .collect::<Result<Vec<_>, _>>()?),
-        );
-        b.insert("minimum_should_match".into(), min["min_count"].clone());
-    }
-    Ok(json!({"bool": b}))
-}
-
-fn condition(c: &Value) -> Res {
-    if c.get("must").is_some() || c.get("should").is_some() || c.get("must_not").is_some() {
-        return user_filter(c);
-    }
-    if let Some(f) = c.get("filter") {
-        return user_filter(f);
-    }
-    if let Some(ids) = c.get("has_id") {
-        return Ok(id_terms(ids.as_array().map(Vec::as_slice).unwrap_or(&[])));
-    }
-    if let Some(key) = c
-        .pointer("/is_empty/key")
-        .or_else(|| c.pointer("/is_null/key"))
-    {
-        return Ok(json!({"bool": {"must_not": [{"exists": {"field": key}}]}}));
-    }
-    let key = c["key"]
-        .as_str()
-        .ok_or((400, format!("unsupported filter condition: {c}")))?;
-    // `items[].sku`: arrays are flattened, so the path is `items.sku`.
-    let key = &key.replace("[]", "");
-    if let Some(m) = c.get("match") {
-        if let Some(v) = m.get("value") {
-            return Ok(json!({"term": {key: scalar(v)}}));
-        }
-        if let Some(v) = m.get("any") {
-            return Ok(json!({"terms": {key: scalars(v)}}));
-        }
-        if let Some(v) = m.get("except") {
-            return Ok(json!({"bool": {"must_not": [{"terms": {key: scalars(v)}}]}}));
-        }
-    }
-    if let Some(r) = c.get("range") {
-        let bounds: Map<String, Value> = ["gt", "gte", "lt", "lte"]
-            .iter()
-            .filter_map(|k| {
-                r.get(*k)
-                    .filter(|v| !v.is_null())
-                    .map(|v| (k.to_string(), scalar(v)))
-            })
-            .collect();
-        return Ok(json!({"range": {key: bounds}}));
-    }
-    Err((400, format!("unsupported filter condition: {c}")))
-}
-
-/// Kosha filter values are strings: `5` → `"5"`, `true` → `"true"`.
-fn scalar(v: &Value) -> Value {
-    match v {
-        Value::String(_) => v.clone(),
-        other => json!(other.to_string()),
-    }
-}
-
-fn scalars(v: &Value) -> Value {
-    json!(v
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(scalar)
-        .collect::<Vec<_>>())
-}
-
 /// Kosha hits → Qdrant points (`ScoredPoint` when `scored`, else `Record`).
-fn points(hits: &Value, body: &Value, scored: bool) -> Vec<Value> {
+fn points(hits: &[Value], body: &Value, scored: bool) -> Vec<Value> {
     let with_payload = body
         .get("with_payload")
         .cloned()
@@ -538,15 +598,11 @@ fn points(hits: &Value, body: &Value, scored: bool) -> Vec<Value> {
         .or_else(|| body.get("with_vectors"))
         .cloned()
         .unwrap_or(json!(false));
-    hits["results"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    hits.iter()
         .filter(|d| d["doc_id"] != META_ID)
         .map(|d| {
-            let id = field_value(d, ID_FIELD).or_else(|| d["doc_id"].as_str().map(str::to_string)).unwrap_or_default();
-            let payload = field_value(d, PAYLOAD_FIELD).and_then(|p| serde_json::from_str(&p).ok()).unwrap_or(json!({}));
-            let mut p = json!({"id": id_json(&id), "payload": select_payload(payload, &with_payload), "vector": select_vectors(d, &with_vector)});
+            let payload = select_payload(hit_payload(d), &with_payload);
+            let mut p = json!({"id": id_json(&hit_id(d)), "payload": payload, "vector": select_vectors(d, &with_vector)});
             if scored {
                 // Kosha's kNN score is `(cosine + 1) * 10`; Qdrant's is the cosine.
                 p["score"] = json!(d["score"].as_f64().map_or(0.0, |s| s / 10.0 - 1.0));
@@ -633,33 +689,6 @@ fn field_value(doc: &Value, name: &str) -> Option<String> {
         })
 }
 
-fn flatten_payload(prefix: &str, v: &Value, out: &mut Vec<Value>) {
-    match v {
-        Value::Object(o) => {
-            for (k, v) in o {
-                let name = if prefix.is_empty() {
-                    k.clone()
-                } else {
-                    format!("{prefix}.{k}")
-                };
-                flatten_payload(&name, v, out);
-            }
-        }
-        Value::Array(a) => a.iter().for_each(|v| flatten_payload(prefix, v, out)),
-        Value::String(s) => out.push(json!({"name": prefix, "field_type": "Keyword", "value": s})),
-        Value::Bool(b) => {
-            out.push(json!({"name": prefix, "field_type": "Boolean", "value": b.to_string()}))
-        }
-        // Every number is a Float: Qdrant clients send range bounds as
-        // floats (`5.0`), which an Integer column does not match, and one
-        // key may hold both `3` and `3.5`.
-        Value::Number(n) => {
-            out.push(json!({"name": prefix, "field_type": "Float", "value": n.to_string()}))
-        }
-        Value::Null => {}
-    }
-}
-
 fn vec_field(name: &str) -> String {
     if name.is_empty() {
         VEC_FIELD.into()
@@ -675,9 +704,28 @@ fn vector_field(name: &str, v: &Value) -> Value {
 fn id_string(id: &Value) -> Option<String> {
     match id {
         Value::Number(n) => n.as_u64().map(|n| n.to_string()),
-        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::String(s) if !s.is_empty() => Some(normalize_uuid(s).unwrap_or_else(|| s.clone())),
         _ => None,
     }
+}
+
+/// A UUID in Qdrant's canonical form: lowercase, hyphenated.
+fn normalize_uuid(s: &str) -> Option<String> {
+    let s = s.strip_prefix("urn:uuid:").unwrap_or(s);
+    let s = s.trim_start_matches('{').trim_end_matches('}');
+    let hex: String = s.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let h = hex.to_ascii_lowercase();
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    ))
 }
 
 fn id_json(id: &str) -> Value {

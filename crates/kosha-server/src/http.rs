@@ -251,8 +251,7 @@ impl Response {
         }
     }
 
-    /// The whole body, reading a file body into memory. Tests only.
-    #[cfg(test)]
+    /// The whole body, reading a file body into memory.
     pub fn body_bytes(&mut self) -> Vec<u8> {
         use std::io::Read;
         match &mut self.body {

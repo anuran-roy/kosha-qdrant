@@ -78,6 +78,7 @@ mod org_admin;
 mod posting_presence_tests;
 mod posting_spans;
 mod public_url;
+mod qdrant;
 mod rerank;
 mod role;
 mod routes;
@@ -7134,6 +7135,11 @@ fn dispatch(state: &AppState, request: http::Request) -> http::Response {
 }
 
 fn dispatch_request(state: &AppState, request: http::Request) -> http::Response {
+    // Qdrant-compatible REST API: translated into `/v1` calls that come
+    // back through here, authenticated with the caller's own headers.
+    if let Some(response) = qdrant::handle(&request, &|r| dispatch_request(state, r)) {
+        return response;
+    }
     let started = Instant::now();
     let mut request_line = request.request_line();
     let headers = request.headers;
@@ -7987,6 +7993,8 @@ fn authenticate(
         .map(|v| v.as_str())
         .and_then(|v| v.strip_prefix("Bearer "))
         .or_else(|| headers.get("x-api-key").map(|v| v.as_str()))
+        // Qdrant clients send `api-key` (see `qdrant.rs`).
+        .or_else(|| headers.get("api-key").map(|v| v.as_str()))
         .or_else(|| {
             // Check case-insensitively for x-api-key (raw headers may preserve case)
             headers.iter().find_map(|(k, v)| {

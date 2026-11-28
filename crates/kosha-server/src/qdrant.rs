@@ -483,6 +483,8 @@ fn condition(c: &Value) -> Res {
     let key = c["key"]
         .as_str()
         .ok_or((400, format!("unsupported filter condition: {c}")))?;
+    // `items[].sku`: arrays are flattened, so the path is `items.sku`.
+    let key = &key.replace("[]", "");
     if let Some(m) = c.get("match") {
         if let Some(v) = m.get("value") {
             return Ok(json!({"term": {key: scalar(v)}}));
@@ -648,11 +650,11 @@ fn flatten_payload(prefix: &str, v: &Value, out: &mut Vec<Value>) {
         Value::Bool(b) => {
             out.push(json!({"name": prefix, "field_type": "Boolean", "value": b.to_string()}))
         }
-        Value::Number(n) if n.is_f64() => {
-            out.push(json!({"name": prefix, "field_type": "Float", "value": n.to_string()}))
-        }
+        // Every number is a Float: Qdrant clients send range bounds as
+        // floats (`5.0`), which an Integer column does not match, and one
+        // key may hold both `3` and `3.5`.
         Value::Number(n) => {
-            out.push(json!({"name": prefix, "field_type": "Integer", "value": n.to_string()}))
+            out.push(json!({"name": prefix, "field_type": "Float", "value": n.to_string()}))
         }
         Value::Null => {}
     }

@@ -35,6 +35,7 @@ The public routes in brief:
 | `POST .../branch`, `GET .../branches`, `DELETE .../branch` | Copy-on-write branches (#208). |
 | `GET /v1/usage`, `GET /v1/billing` | Usage metering and billing, when enabled. |
 | `GET /v1/healthz` | Liveness (SDK `ping`). |
+| `/collections/...`, `GET /` | The Qdrant-compatible REST API, outside `/v1` and the OpenAPI document. Each call runs as the native routes above, under the same key. See [docs/compat/qdrant.md](../compat/qdrant.md). |
 
 Operational endpoints, unversioned and outside the spec (see
 [docs/operations/endpoints.md](../operations/endpoints.md)): `GET /healthz`

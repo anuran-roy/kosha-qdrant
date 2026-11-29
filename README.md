@@ -13,7 +13,7 @@ Architecture: [DESIGN.md](DESIGN.md). What the server actually promises, and wha
 
 Elasticsearch and OpenSearch fuse compute and storage. Every data node holds its shards, scaling queries means moving those shards, and an idle tenant still occupies heap and disk. Recovery is a cluster operation.
 
-Kosha splits those roles. Segment files in S3 are the only copy that has to survive. Each process keeps a read-through NVMe cache. Adding a query node is starting a process near the bucket. The API is close to the Elasticsearch JSON that applications already send, translated by the [Python client](clients/python); it is not a full Query DSL. The gaps are listed in [the compatibility matrix](docs/compat/opensearch.md) and under [What is not supported yet](#what-is-not-supported-yet).
+Kosha splits those roles. Segment files in S3 are the only copy that has to survive. Each process keeps a read-through NVMe cache. Adding a query node is starting a process near the bucket. The API is close to the Elasticsearch JSON that applications already send, translated by the [Python client](clients/python); it is not a full Query DSL. The gaps are listed in [the compatibility matrix](docs/compat/opensearch.md) and under [What is not supported yet](#what-is-not-supported-yet). The server also speaks a subset of Qdrant's REST API, so `qdrant-client` works against it: see [docs/compat/qdrant.md](docs/compat/qdrant.md).
 
 ## 60-second quickstart
 
@@ -87,6 +87,7 @@ Which image name is the one CI publishes, and why an older `ravidecoverai/kosha`
 | Feature reference (query, indexing, analyzers, vectors) | [docs/reference/features.md](docs/reference/features.md) |
 | HTTP API, including delete | [docs/reference/http-api.md](docs/reference/http-api.md) |
 | Elasticsearch / OpenSearch compatibility | [docs/compat/opensearch.md](docs/compat/opensearch.md) |
+| Qdrant REST API compatibility | [docs/compat/qdrant.md](docs/compat/qdrant.md) |
 | Moving an index | [docs/migration/from-elasticsearch.md](docs/migration/from-elasticsearch.md) |
 | Configuration | [docs/configuration.md](docs/configuration.md) |
 | Guarantees and limits | [docs/guarantees.md](docs/guarantees.md) |
@@ -105,7 +106,8 @@ BM25 (including phrases, fuzzy, per-field boosts, and block-max WAND), filtered 
 ### What is not supported yet
 
 - A full Elasticsearch Query DSL. `script_score`, `query_string`, nested documents, and a lot of the rest are rejected by the Python client rather than silently dropped. The matrix is [docs/compat/opensearch.md](docs/compat/opensearch.md).
-- gRPC. The proto describes it; HTTP/JSON is the transport that runs.
+- gRPC. The proto describes it; HTTP/JSON is the transport that runs. The Qdrant API is REST only for the same reason.
+- Qdrant distances other than Cosine, payload-only updates, and Qdrant's recommend, discover and fusion queries. The list is in [docs/compat/qdrant.md](docs/compat/qdrant.md#not-supported).
 - Several analyzer features: synonyms, n-grams, non-English stemmers, full Unicode case folding.
 - A namespace-level centroid index. Each segment still has its own vector postings.
 - The longer list, including rerank and fuzzy limits, is in [docs/reference/features.md](docs/reference/features.md#not-supported-yet).
